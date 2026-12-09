@@ -1,40 +1,403 @@
 
-name: Curtana HakiOS CI
+name: Curtana - Full HakiOS Cloud Build
 
 on:
-  push:
-  pull_request:
   workflow_dispatch:
+    inputs:
+      build_m2v:
+        description: Build experimental Metal2Vulkan + Turnip
+        required: true
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 jobs:
-  validate:
-    runs-on: ubuntu-latest
+  build:
+    name: Build Curtana iOS 16.5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      DEVICE: curtana
+      IPSW_FILE: iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
+      IPSW_URL: https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-85130/6AB0D10A-8AF9-4F6C-8CF5-A1B315CABE88/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw
+      IPSW_SHA256: c1091c401f67e3aa7cdfeb2cc19e6c79be3c957aae4e097a019e9ccea07d52f2
+      REPO_PRIVATE: ${{ github.event.repository.private }}
+      AGE_RECIPIENT: ${{ vars.AGE_RECIPIENT }}
 
     steps:
-      - name: Checkout HakiOS core
+      # ------------------------------------------------
+      # 1. Get your Curtana HakiOS source
+      # ------------------------------------------------
+
+      - name: Checkout Curtana
         uses: actions/checkout@v4
         with:
-          repository: oosexgang/hakios-xnu-kernel
-          ref: main
-          path: hakios
+          fetch-depth: 1
 
-      - name: Checkout Curtana device port
-        uses: actions/checkout@v4
-        with:
-          path: hakios/devices/miatoll
+      # ------------------------------------------------
+      # 2. Prepare cloud machine
+      # ------------------------------------------------
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Test device configuration
-        working-directory: hakios
+      - name: Free runner disk space
         run: |
-          python3 tools/hakios-device-test.py
-          python3 tools/hakios-device.py check
-          python3 tools/hakios-config-test.py
-          python3 tools/drivers-check.py
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/powershell \
+            /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL
+
+          sudo apt-get clean
+          df -h /
+          free -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            lld \
+            7zip \
+            lz4 \
+            liblz4-dev \
+            python3 \
+            python3-pip \
+            python3-venv \
+            cmake \
+            ninja-build \
+            meson \
+            pkg-config \
+            glslang-tools \
+            libssl-dev \
+            libelf-dev \
+            libxml2-dev \
+            libncurses-dev \
+            libffi-dev \
+            zlib1g-dev \
+            flex \
+            bison \
+            bc \
+            cpio \
+            rsync \
+            curl \
+            wget \
+            git \
+            unzip \
+            zip \
+            age
+
+      # ------------------------------------------------
+      # 3. Validate Curtana
+      # ------------------------------------------------
+
+      - name: Validate device configuration
+        run: |
+          set -euo pipefail
+
+          test -f Makefile
+          test -f tools/hakios-device.py
+          test -f devices/curtana/device.conf
+
+          python3 tools/hakios-device.py check curtana
+
+          DEFCONFIG=$(awk \
+            '$1 == "defconfig" {print $2; exit}' \
+            devices/curtana/device.conf)
+
+          if [ -z "$DEFCONFIG" ]; then
+            DEFCONFIG=curtana_defconfig
+          fi
+
+          test -f "devices/curtana/configs/$DEFCONFIG"
+
+          echo "DEFCONFIG=$DEFCONFIG" >> "$GITHUB_ENV"
+
+          echo "Curtana configuration validated."
+          echo "Defconfig: $DEFCONFIG"
+
+      # ------------------------------------------------
+      # 4. Protect Apple-derived images
+      # ------------------------------------------------
+
+      - name: Check artifact privacy
+        run: |
+          if [ "$REPO_PRIVATE" != "true" ] &&
+             [ -z "$AGE_RECIPIENT" ]; then
+            echo "::error::This repository is public."
+            echo "Set the AGE_RECIPIENT repository variable"
+            echo "or make the repository private."
+            exit 1
+          fi
+
+      # ------------------------------------------------
+      # 5. Install LLVM 21 and Rust for M2V
+      # ------------------------------------------------
+
+      - name: Install LLVM 21
+        if: ${{ inputs.build_m2v }}
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh \
+            -O /tmp/llvm.sh
+
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 21
+
+          sudo apt-get install -y \
+            llvm-21 \
+            llvm-21-dev \
+            clang-21 \
+            lld-21
+
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust 1.98
+        if: ${{ inputs.build_m2v }}
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf \
+            https://sh.rustup.rs | sh -s -- \
+            -y \
+            --profile minimal \
+            --default-toolchain 1.98.0 \
+            --target aarch64-apple-ios
+
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # ------------------------------------------------
+      # 6. Download official Apple IPSW
+      # ------------------------------------------------
+
+      - name: Download iOS 16.5 IPSW
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/ipsw"
+
+          IPSW_PATH="$RUNNER_TEMP/ipsw/$IPSW_FILE"
+
+          curl \
+            --fail \
+            --location \
+            --show-error \
+            --retry 5 \
+            --retry-all-errors \
+            --retry-delay 10 \
+            --output "$IPSW_PATH" \
+            "$IPSW_URL"
+
+          echo "$IPSW_SHA256  $IPSW_PATH" \
+            | sha256sum --check
+
+          echo "IPSW_PATH=$IPSW_PATH" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------
+      # 7. Configure Curtana kernel
+      # ------------------------------------------------
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+
+          make "$DEFCONFIG"
+
+          make config
+
+          python3 tools/hakios-config.py check
+
+      # ------------------------------------------------
+      # 8. Compile XNU
+      # ------------------------------------------------
+
+      - name: Build XNU kernel
+        run: |
+          set -euo pipefail
+
+          make kernel JOBS=2
+
+          test -f hakios-kernel
+
+      # ------------------------------------------------
+      # 9. Extract Apple system files
+      # ------------------------------------------------
+
+      - name: Unpack IPSW
+        run: |
+          set -euo pipefail
+
+          make unpack IPSW="$IPSW_PATH"
+
+      # ------------------------------------------------
+      # 10. Build Darwin loader
+      # ------------------------------------------------
+
+      - name: Build Darwin loader
+        run: |
+          set -euo pipefail
+
+          make loader
+
+          test -f xnuloader/loader.efi
+
+      # ------------------------------------------------
+      # 11. Build Mesa, Turnip and Metal2Vulkan
+      # ------------------------------------------------
+
+      - name: Build Mesa
+        if: ${{ inputs.build_m2v }}
+        run: |
+          set -euo pipefail
+          tools/mk-mesa.sh
+
+      - name: Build Turnip
+        if: ${{ inputs.build_m2v }}
+        run: |
+          set -euo pipefail
+          tools/mk-turnip.sh
+
+      - name: Build Metal2Vulkan
+        if: ${{ inputs.build_m2v }}
+        run: |
+          set -euo pipefail
+          tools/mk-m2v.sh
+
+      # ------------------------------------------------
+      # 12. Build iOS APFS images
+      # ------------------------------------------------
+
+      - name: Build iOS with Metal2Vulkan
+        if: ${{ inputs.build_m2v }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/ca-share"
+
+          METAL_PLUGIN=ca \
+          TURNIP=1 \
+          M2V=1 \
+          RC_JOBS=rc.jobs.bench \
+          EXTRA_SHARE="$RUNNER_TEMP/ca-share" \
+          REST=1 \
+          SYSTEM=1 \
+          userland/build.sh
+
+      - name: Build standard iOS images
+        if: ${{ !inputs.build_m2v }}
+        run: |
+          set -euo pipefail
+
+          REST=1 SYSTEM=1 userland/build.sh
+
+      # ------------------------------------------------
+      # 13. Build U-Boot
+      # ------------------------------------------------
+
+      - name: Build Curtana U-Boot
+        run: |
+          set -euo pipefail
+
+          make u-boot DEVICE=curtana
+
+      - name: Create fastboot U-Boot image
+        run: |
+          set -euo pipefail
+
+          make u-boot-img DEVICE=curtana
+
+          test -f hakios-u-boot.img
+
+      # ------------------------------------------------
+      # 14. Prepare boot package
+      # ------------------------------------------------
+
+      - name: Package boot files
+        run: |
+          set -euo pipefail
+
+          OUT="$RUNNER_TEMP/curtana-package"
+
+          mkdir -p \
+            "$OUT/xnuloader" \
+            "$OUT/userland"
+
+          install -D hakios-kernel \
+            "$OUT/hakios-kernel"
+
+          install -D xnuloader/loader.efi \
+            "$OUT/xnuloader/loader.efi"
+
+          install -D hakios-u-boot.img \
+            "$OUT/hakios-u-boot.img"
+
+          install -D .config \
+            "$OUT/.config"
+
+          install -D devices/curtana/device.conf \
+            "$OUT/device.conf"
+
+          test -f userland/root.apfs
+          test -f userland/system.apfs
+
+          if [ "$REPO_PRIVATE" = "true" ]; then
+
+            install -D userland/root.apfs \
+              "$OUT/userland/root.apfs"
+
+            install -D userland/system.apfs \
+              "$OUT/userland/system.apfs"
+
+          else
+
+            tar -C userland -czf - \
+              root.apfs system.apfs \
+              | age -r "$AGE_RECIPIENT" \
+                -o "$OUT/darwin-images.tar.gz.age"
+
+          fi
+
+          cat > "$OUT/BOOT-README.txt" <<'EOF'
+          HakiOS Curtana build package
+
+          Target: Curtana / SM7125
+          IPSW: iOS 16.5 / 20F66
+
+          Contents:
+          - hakios-kernel
+          - xnuloader/loader.efi
+          - hakios-u-boot.img
+          - .config
+          - device.conf
+          - Darwin APFS images (encrypted if repository is public)
+
+          IMPORTANT:
+          This is not a flashable Android ROM.
+
+          The cloud runner cannot access the physical phone.
+
+          Phone-specific firmware must be pulled from Android
+          with ADB using the device's pull-firmware.sh.
+
+          Do not use fastboot flash.
+
+          The final test must use the documented HakiOS
+          RAM boot procedure with the phone connected locally.
+          EOF
+
+          echo "===== PACKAGE CONTENTS ====="
+          find "$OUT" -type f -printf '%p %s bytes\n'
+
+      # ------------------------------------------------
+      # 15. Upload build artifacts
+      # ------------------------------------------------
+
+      - name: Upload Curtana boot package
+        uses: actions/upload-artifact@v4
+        with:
+          name: curtana-ios16.5-boot-package
+          path: ${{ runner.temp }}/curtana-package/
+          if-no-files-found: error
+          retention-days: 3
