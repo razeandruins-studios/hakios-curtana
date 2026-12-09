@@ -1,0 +1,40 @@
+
+name: Curtana HakiOS CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout HakiOS core
+        uses: actions/checkout@v4
+        with:
+          repository: oosexgang/hakios-xnu-kernel
+          ref: main
+          path: hakios
+
+      - name: Checkout Curtana device port
+        uses: actions/checkout@v4
+        with:
+          path: hakios/devices/miatoll
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test device configuration
+        working-directory: hakios
+        run: |
+          python3 tools/hakios-device-test.py
+          python3 tools/hakios-device.py check
+          python3 tools/hakios-config-test.py
+          python3 tools/drivers-check.py
