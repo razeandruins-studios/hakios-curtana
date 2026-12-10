@@ -168,14 +168,29 @@ jobs:
           # --break-system-packages: the runner's python3 is PEP-668 "externally managed".
           pip3 install --break-system-packages -r pip-requirements.txt 2>&1 | tail -n 4
           echo "== pip-requirements =="; cat pip-requirements.txt | grep -vE '^\s*#|^$'
-          # The SDE installs mu_nasm@20016.1.1 with 'mono NuGet.exe' — on Linux that REQUIRES mono
-          # (Mu-Silicium's own setup_env.sh apt line installs mono-devel for this). mu_nasm is the only
-          # NuGet-type dep, so without mono it's the single one that fails ("unable to update 1").
-          # The package lives on a public Azure DevOps feed (confirmed reachable), so with mono present
-          # the install succeeds. Retry only as a safety net; stop as soon as the .fd appears.
+          # mu_nasm@20016.1.1 is NOT on nuget.org (only 2.13.3/2.14.2/2.15.5 there). It lives on the
+          # Azure DevOps feed Basetools-Binary (flat2 index lists 20016.1.1). The SDE's NuGet client only
+          # sees nuget.org by default, so it can never find it — that's why mono alone didn't fix it.
+          # Point NuGet at BOTH feeds with a nuget.config at the build root (and $HOME) and install mono
+          # so 'mono NuGet.exe' can run on Linux. mu_nasm is the only NuGet-type dep; the other 3 verify
+          # from nuget.org fine. Retry only as a safety net; stop as soon as the .fd appears.
           sudo apt-get install -y nasm mono-devel 2>/dev/null || true
+          AZURE_FEED="https://pkgs.dev.azure.com/projectmu/mu/_packaging/Basetools-Binary/nuget/v3/index.json"
+          nuget_xml='<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <packageSources>
+    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+    <add key="mu-Basetools-Binary" value="'"$AZURE_FEED"'" />
+  </packageSources>
+</configuration>'
+          # NuGet walks up from CWD for nuget.config, and reads the per-user config on Linux; the SDE's
+          # BaseTools NuGet handler may run from the EDK2 tree, so write all three plausible locations.
+          printf '%s\n' "$nuget_xml" > nuget.config
+          mkdir -p "$HOME/.nuget/NuGet" && printf '%s\n' "$nuget_xml" > "$HOME/.nuget/NuGet/NuGet.Config"
+          [ -d Mu_Basecore/BaseTools ] && printf '%s\n' "$nuget_xml" > Mu_Basecore/BaseTools/nuget.config
+          echo "nuget.config written (sources: nuget.org + mu-Basetools-Binary); mu_nasm@20016.1.1 is on the Azure feed"
           clb="$(dirname "$(command -v clang-18 || command -v clang)")"
-          echo "UEFI build with clang at $clb (nasm: $(command -v nasm || echo absent), mono: $(command -v mono || echo 'ABSENT — mu_nasm will fail'))"; echo >> "$S"
+          echo "UEFI build with clang at $clb (nasm: $(command -v nasm || echo absent), mono: $(command -v mono || echo 'ABSENT'), nuget config: $(ls -1 nuget.config 2>/dev/null || echo none))"; echo >> "$S"
           for attempt in 1 2 3; do
             echo "== UEFI build attempt $attempt ==" | tee -a "$S"
             CLANG_BIN="$clb" python3 build_uefi.py -d miatoll -m 0 -r RELEASE 2>&1 | tee -a "$S" | tail -n 12
