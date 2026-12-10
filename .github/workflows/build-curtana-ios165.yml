@@ -168,12 +168,14 @@ jobs:
           # --break-system-packages: the runner's python3 is PEP-668 "externally managed".
           pip3 install --break-system-packages -r pip-requirements.txt 2>&1 | tail -n 4
           echo "== pip-requirements =="; cat pip-requirements.txt | grep -vE '^\s*#|^$'
-          # EDK2's SDE fetches a pinned nasm (mu_nasm) from NuGet — that fetch is flaky on runners and
-          # aborted the build ("We were unable to successfully update 1 dependencies"). Provide a system
-          # nasm and retry the build; stop as soon as the .fd appears.
-          sudo apt-get install -y nasm 2>/dev/null || true
+          # The SDE installs mu_nasm@20016.1.1 with 'mono NuGet.exe' — on Linux that REQUIRES mono
+          # (Mu-Silicium's own setup_env.sh apt line installs mono-devel for this). mu_nasm is the only
+          # NuGet-type dep, so without mono it's the single one that fails ("unable to update 1").
+          # The package lives on a public Azure DevOps feed (confirmed reachable), so with mono present
+          # the install succeeds. Retry only as a safety net; stop as soon as the .fd appears.
+          sudo apt-get install -y nasm mono-devel 2>/dev/null || true
           clb="$(dirname "$(command -v clang-18 || command -v clang)")"
-          echo "UEFI build with clang at $clb (nasm: $(command -v nasm || echo 'system nasm absent'))"; echo >> "$S"
+          echo "UEFI build with clang at $clb (nasm: $(command -v nasm || echo absent), mono: $(command -v mono || echo 'ABSENT — mu_nasm will fail'))"; echo >> "$S"
           for attempt in 1 2 3; do
             echo "== UEFI build attempt $attempt ==" | tee -a "$S"
             CLANG_BIN="$clb" python3 build_uefi.py -d miatoll -m 0 -r RELEASE 2>&1 | tee -a "$S" | tail -n 12
@@ -308,7 +310,7 @@ jobs:
           set -e
           sys=$(find . -name system.apfs 2>/dev/null | head -1)
           if [ -z "$sys" ]; then echo "no system.apfs to split"; echo "system: FAIL" | tee -a "$GITHUB_WORKSPACE/BUILD-STATUS.txt"; exit 0; fi
-          split -b 1900m -d -a 4 "$sys" out/cortana/system.apfs.part
+          split -b 1900m -d -a 4 "$sys" out/cortana/system.apfs.part.
           echo "system parts: $(ls -1 out/cortana/system.apfs.part* | wc -l) (each <= 1.9 GB)"
           echo "system: PASS ($sys, split)" >> "$GITHUB_WORKSPACE/BUILD-STATUS.txt"
 
