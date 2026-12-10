@@ -82,7 +82,7 @@ jobs:
           set +e
           sudo apt-get update 2>&1 | tail -n 2
           if ! sudo apt-get install -y --no-install-recommends \
-            build-essential clang lld lz4 autoconf automake flex bison \
+            build-essential clang llvm lld lz4 autoconf automake flex bison \
             git curl wget ca-certificates gnupg tar xz-utils python3 python3-dev python3-pip \
             ldid libxml2-dev libxml2 2>&1 | tail -n 8; then
             echo "apt-get: some packages unavailable (continuing)" | tee -a "$S"
@@ -210,6 +210,11 @@ jobs:
             echo "kernel: PASS ($(wc -c < hakios-kernel) bytes)" | tee -a "$S"
           else
             echo "kernel: FAIL (no hakios-kernel produced)" | tee -a "$S"
+            # The real error is usually inside a sub-build log, not on the make stdout. Dump the ones
+            # that exist so the artifact's BUILD-STATUS.txt names the actual failure.
+            for lg in xnu-deps/exporthdrs.log xnu-deps/mig-build.log xnu-deps/tcsh-build.log xnu-deps/libpthread-build.log; do
+              [ -f "$lg" ] && { echo "----- $lg (tail) -----"; tail -n 25 "$lg" | tee -a "$S"; }
+            done
           fi
           true
 
