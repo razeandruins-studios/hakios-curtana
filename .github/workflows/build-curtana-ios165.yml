@@ -98,10 +98,21 @@ jobs:
           if ! clang-18 --version >/dev/null 2>&1; then
             ( wget -O- https://apt.llvm.org/llvm.sh 2>/dev/null | sudo bash -s 18 ) || sudo apt-get install -y clang-18 lld-18 || true
           fi
+          # Mu-Silicium's UEFI make calls unversioned 'llvm-objcopy'/'llvm-ar'/'llvm-strip', but on
+          # Ubuntu those only exist as versioned tools (llvm-objcopy-18, ...). Add the llvm tools
+          # package and expose the unversioned names the build expects.
+          sudo apt-get install -y llvm-18-tools llvm-18-dev 2>/dev/null || true
+          for t in llvm-objcopy llvm-ar llvm-strip; do
+            if ! command -v "$t" >/dev/null 2>&1; then
+              v=$(ls -1 /usr/bin/${t}-* 2>/dev/null | head -1)
+              [ -n "$v" ] && sudo ln -sf "$v" "/usr/local/bin/$t"
+            fi
+          done
           # Record what is actually present; the build adapts to the missing pieces.
           { 7z i 2>/dev/null | head -1; 7zz i 2>/dev/null | head -1; } | head -1
           clang --version 2>/dev/null | head -1
           { clang-18 --version 2>/dev/null | head -1 || echo "clang-18 absent (UEFI will use plain clang)"; }
+          echo "llvm-objcopy: $( { llvm-objcopy --version 2>/dev/null | head -1; } || echo MISSING )"
           { command -v ldid >/dev/null && echo "ldid present"; } || echo "ldid MISSING"
           echo "toolchain: set up (see above for what is present)" | tee -a "$S"
 
@@ -222,16 +233,25 @@ jobs:
         run: |
           S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
           set +e
+          # The loader links with lld-link (from lld). On Ubuntu it may only exist as lld-link-18.
+          if ! command -v lld-link >/dev/null 2>&1; then
+            v=$(ls -1 /usr/bin/lld-link-* 2>/dev/null | head -1)
+            [ -n "$v" ] && sudo ln -sf "$v" /usr/local/bin/lld-link
+          fi
           # A python lzfse decoder is needed to read the IPSW's DeviceTree; pip it (small) so mkidentity works
           # even when the kernel's xnu-deps host tools were never built.
           pip3 install --break-system-packages lzfse 2>/dev/null || true
-          bash xnuloader/mkidentity.sh 2>&1 | tail -n 5 || bash xnuloader/mkidentity.sh --placeholder 2>&1 | tail -n 5
-          bash xnuloader/build.sh 2>&1 | tail -n 5
+          # Capture the full build into BUILD-STATUS so a failure is diagnosable from the artifact.
+          bash xnuloader/mkidentity.sh > /tmp/loader-mkidentity.log 2>&1 || bash xnuloader/mkidentity.sh --placeholder > /tmp/loader-mkidentity.log 2>&1
+          echo "== loader mkidentity =="; tail -n 6 /tmp/loader-mkidentity.log | tee -a "$S"
+          bash xnuloader/build.sh > /tmp/loader-build.log 2>&1
+          echo "== loader build =="; tail -n 8 /tmp/loader-build.log | tee -a "$S"
           # xnuloader/build.sh cd's into xnuloader/ and writes loader.efi there
           if [ -f xnuloader/loader.efi ]; then
             echo "loader: PASS (xnuloader/loader.efi)" | tee -a "$S"
           else
-            echo "loader: FAIL (no xnuloader/loader.efi)" | tee -a "$S"
+            echo "loader: FAIL (no xnuloader/loader.efi — full log below)" | tee -a "$S"
+            cat /tmp/loader-mkidentity.log /tmp/loader-build.log | tail -n 40 | tee -a "$S"
           fi
           true
 
