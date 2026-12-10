@@ -40,7 +40,9 @@ on:
 env:
   IPSW_URL: "https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-85130/6AB0D10A-8AF9-4F6C-8CF5-A1B315CABE88/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw"
   IPSW_SIZE: "6165698198"   # the one 16.5 20F66 build sysimage/unpack.sh is written for
-  THEOS: "$HOME/theos"
+  # NOTE: $THEOS is set per step in the shell (as $HOME/theos) — a top-level `env:` value does NOT
+  # shell-expand $HOME, so it would stay the literal string "$HOME/theos" and cctools would land in
+  # a bogus directory that xnu-deps/setup.sh could not find.
 
 jobs:
   build:
@@ -151,6 +153,10 @@ jobs:
           set +e
           bash devices/miatoll/uefi/apply.sh 2>&1 | tee -a "$S"
           cd Mu-Silicium-3.6 2>/dev/null || { echo "UEFI: FAIL (apply.sh did not create Mu-Silicium-3.6)" | tee -a "$S"; exit 0; }
+          # build_uefi.py imports coloured logs and the EDK2 pytool libs — Mu-Silicium ships the list.
+          # --break-system-packages: the runner's python3 is PEP-668 "externally managed".
+          pip3 install --break-system-packages -r pip-requirements.txt 2>&1 | tail -n 4
+          echo "== pip-requirements =="; cat pip-requirements.txt | grep -vE '^\s*#|^$'
           clb="$(dirname "$(command -v clang-18 || command -v clang)")"
           echo "UEFI build with clang at $clb"; echo >> "$S"
           CLANG_BIN="$clb" python3 build_uefi.py -d miatoll -m 0 -r RELEASE 2>&1 | tee -a "$S"
@@ -176,6 +182,7 @@ jobs:
         if: ${{ inputs.BUILD_KERNEL == '1' }}
         run: |
           S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          THEOS="$HOME/theos"     # $HOME must expand in the shell — a top-level env: would leave it literal
           # Fail-soft: the kernel is the fragile step; a broken toolchain just means the kernel is skipped.
           set +e
           mkdir -p "$THEOS/toolchain"
@@ -194,9 +201,11 @@ jobs:
         if: ${{ inputs.BUILD_KERNEL == '1' }}
         run: |
           S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          THEOS="$HOME/theos"     # export it so xnu-deps/setup.sh finds the cctools + SDK from the last step
           set +e
-          echo "kernel: attempting 'make kernel'" >> "$S"
-          make kernel 2>&1 | tee -a "$S" | tail -n 5
+          echo "kernel: attempting 'make kernel' (THEOS=$THEOS)" >> "$S"
+          export THEOS
+          make kernel 2>&1 | tee -a "$S" | tail -n 8
           if [ -f hakios-kernel ]; then
             echo "kernel: PASS ($(wc -c < hakios-kernel) bytes)" | tee -a "$S"
           else
@@ -210,14 +219,14 @@ jobs:
           set +e
           # A python lzfse decoder is needed to read the IPSW's DeviceTree; pip it (small) so mkidentity works
           # even when the kernel's xnu-deps host tools were never built.
-          pip3 install lzfse 2>/dev/null || true
+          pip3 install --break-system-packages lzfse 2>/dev/null || true
           bash xnuloader/mkidentity.sh 2>&1 | tail -n 5 || bash xnuloader/mkidentity.sh --placeholder 2>&1 | tail -n 5
           bash xnuloader/build.sh 2>&1 | tail -n 5
-          # xnuloader/build.sh writes to ./loader.efi (cwd = the kernel tree)
-          if [ -f loader.efi ]; then
-            echo "loader: PASS" | tee -a "$S"
+          # xnuloader/build.sh cd's into xnuloader/ and writes loader.efi there
+          if [ -f xnuloader/loader.efi ]; then
+            echo "loader: PASS (xnuloader/loader.efi)" | tee -a "$S"
           else
-            echo "loader: FAIL (no loader.efi)" | tee -a "$S"
+            echo "loader: FAIL (no xnuloader/loader.efi)" | tee -a "$S"
           fi
           true
 
@@ -236,7 +245,7 @@ jobs:
           STAGE=out/cortana
           rm -rf "$STAGE"; mkdir -p "$STAGE"
           # Pull each produced piece into the stage dir by searching (output paths vary step to step).
-          cp -f loader.efi "$STAGE/" 2>/dev/null || true
+          cp -f xnuloader/loader.efi "$STAGE/loader.efi" 2>/dev/null || true
           cp -f out/uefi/MIATOLL_UEFI.fd "$STAGE/" 2>/dev/null || true
           cp -f out/uefi/miatoll.dtb     "$STAGE/" 2>/dev/null || true
           cp -f hakios-kernel            "$STAGE/" 2>/dev/null || true
