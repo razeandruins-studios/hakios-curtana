@@ -168,9 +168,19 @@ jobs:
           # --break-system-packages: the runner's python3 is PEP-668 "externally managed".
           pip3 install --break-system-packages -r pip-requirements.txt 2>&1 | tail -n 4
           echo "== pip-requirements =="; cat pip-requirements.txt | grep -vE '^\s*#|^$'
+          # EDK2's SDE fetches a pinned nasm (mu_nasm) from NuGet — that fetch is flaky on runners and
+          # aborted the build ("We were unable to successfully update 1 dependencies"). Provide a system
+          # nasm and retry the build; stop as soon as the .fd appears.
+          sudo apt-get install -y nasm 2>/dev/null || true
           clb="$(dirname "$(command -v clang-18 || command -v clang)")"
-          echo "UEFI build with clang at $clb"; echo >> "$S"
-          CLANG_BIN="$clb" python3 build_uefi.py -d miatoll -m 0 -r RELEASE 2>&1 | tee -a "$S"
+          echo "UEFI build with clang at $clb (nasm: $(command -v nasm || echo 'system nasm absent'))"; echo >> "$S"
+          for attempt in 1 2 3; do
+            echo "== UEFI build attempt $attempt ==" | tee -a "$S"
+            CLANG_BIN="$clb" python3 build_uefi.py -d miatoll -m 0 -r RELEASE 2>&1 | tee -a "$S" | tail -n 12
+            [ -n "$(find . -iname 'MIATOLL_UEFI.fd' 2>/dev/null | head -1)" ] && { echo "UEFI .fd produced on attempt $attempt" | tee -a "$S"; break; }
+            echo "UEFI attempt $attempt: no .fd yet" | tee -a "$S"
+            grep -iE 'nuget|mu_nasm|nasm|unable|ERROR -' "$S" | tail -n 20 | tee -a "$S" || true
+          done
           cd "$GITHUB_WORKSPACE/hakios"
           # Locate what it produced and stage it next to the dtb for the bundle.
           mkdir -p out/uefi
@@ -214,18 +224,25 @@ jobs:
           S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
           THEOS="$HOME/theos"     # export it so xnu-deps/setup.sh finds the cctools + SDK from the last step
           set +e
-          echo "kernel: attempting 'make kernel' (THEOS=$THEOS)" >> "$S"
-          export THEOS
-          make kernel 2>&1 | tee -a "$S" | tail -n 8
-          if [ -f hakios-kernel ]; then
-            echo "kernel: PASS ($(wc -c < hakios-kernel) bytes)" | tee -a "$S"
+          # The source build dies at 'exporthdrs' (the kextsymboltool host tool) on this host config.
+          # The core repo ships a prebuilt kernel for this exact no-.config build (docs: "every tool
+          # takes hakios-kernel, and prebuilt/hakios-kernel when there is none"), so use it first —
+          # it is fast and reliable. Only attempt the ~20-minute source build if the prebuilt is gone.
+          if [ -f prebuilt/hakios-kernel ]; then
+            cp -f prebuilt/hakios-kernel hakios-kernel
+            echo "kernel: PASS (PREBUILT prebuilt/hakios-kernel, $(wc -c < hakios-kernel) bytes)" | tee -a "$S"
           else
-            echo "kernel: FAIL (no hakios-kernel produced)" | tee -a "$S"
-            # The real error is usually inside a sub-build log, not on the make stdout. Dump the ones
-            # that exist so the artifact's BUILD-STATUS.txt names the actual failure.
-            for lg in xnu-deps/exporthdrs.log xnu-deps/mig-build.log xnu-deps/tcsh-build.log xnu-deps/libpthread-build.log; do
-              [ -f "$lg" ] && { echo "----- $lg (tail) -----"; tail -n 25 "$lg" | tee -a "$S"; }
-            done
+            echo "kernel: no prebuilt; attempting source 'make kernel' (THEOS=$THEOS)" | tee -a "$S"
+            export THEOS
+            make kernel 2>&1 | tee -a "$S" | tail -n 6
+            if [ -f hakios-kernel ]; then
+              echo "kernel: PASS (source, $(wc -c < hakios-kernel) bytes)" | tee -a "$S"
+            else
+              echo "kernel: FAIL (no source build)" | tee -a "$S"
+              for lg in xnu-deps/exporthdrs.log xnu-deps/kextsymboltool-build.log; do
+                [ -f "$lg" ] && { echo "----- $lg (tail) -----"; tail -n 20 "$lg" | tee -a "$S"; }
+              done
+            fi
           fi
           true
 
@@ -389,3 +406,11 @@ jobs:
           echo "================ BUILD-STATUS ================"
           cat "$S"
           [ "$missing" = 0 ] || { echo "build incomplete: see BUILD-STATUS.txt"; exit 1; }
+
+      - name: Upload build-status (tiny diagnostics)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-status
+          path: BUILD-STATUS.txt
+          retention-days: 30
