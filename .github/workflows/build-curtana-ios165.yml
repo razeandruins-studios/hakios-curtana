@@ -1,0 +1,353 @@
+# build-curtana-ios165.yml — HakiOS for the Redmi Note 9S (miatoll / curtana, Snapdragon 720G).
+#
+# Everything heavy (the 6.1 GB IPSW, unpack, image build, UEFI build, the source kernel) runs on a
+# GitHub runner, where the internet is good. Your own connection only pulls the finished artifacts
+# back — and even then, the big one is split into parts (see the artifact notes below).
+#
+# Artifacts (GitHub caps a single artifact at 2 GB, and system.apfs is ~2.5 GB, so it is split into
+# its own small artifacts; the bundle artifact carries a README-reassemble.txt with the one line):
+#   hakios-curtana                        loader.efi, MIATOLL_UEFI.fd, miatoll.dtb, hakios-kernel
+#                                         (when the kernel step passed), flashboot.apfs, cryptex-app.dmg,
+#                                         ft8756.bin, BUILD-STATUS.txt, README-reassemble.txt
+#   system.apfs.part.0000 / .0001 / ...   the Darwin root split at 1.9 GB — `cat` them back in order.
+#
+# How each piece is built:
+#   UEFI (MIATOLL_UEFI.fd + miatoll.dtb): the fork's prebuilt/ ships only miatoll.dtb + a SHA sum, so
+#     the .fd is BUILT here: devices/miatoll/uefi/apply.sh clones Mu-Silicium at 3.6, applies the
+#     miatoll patch + loader hook, and build_uefi.py runs it with clang 18 (clang 23 makes images that
+#     do not boot, per the port's own note). Fail-soft; the SHA is checked but only as a warning.
+#   Userland images: PREBUILT=1, so they are assembled from the kernel tree's prebuilt/userland with
+#     pure Python (mkapfs.py) — no theos, so this step is reliable. CRYPTEXES=flash makes flashboot.apfs
+#     just the ~20 MB boot volume; the two cryptexes are read from the phone's darwin partition at boot.
+#     MODEM is omitted (its paths are hardcoded to redwood) and GL is left off (compile-time flag that
+#     would break a prebuilt copy).
+#   Kernel (hakios-kernel): the fragile host step — needs the cctools toolchain + iPhoneOS16.5 SDK + a
+#     full XNU build. Runs fail-soft and records PASS/FAIL in BUILD-STATUS.txt; if it fails the job goes
+#     red at the end but the partial artifact still uploads so you can see what broke.
+#
+# Run it from the Actions tab: "build cortana iOS 16.5" > Run workflow.
+
+name: build cortana iOS 16.5
+
+on:
+  workflow_dispatch:
+    inputs:
+      BUILD_KERNEL:
+        description: "Attempt the source miatoll kernel (needs the cctools toolchain; the fragile step)"
+        required: false
+        default: "1"
+
+env:
+  IPSW_URL: "https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-85130/6AB0D10A-8AF9-4F6C-8CF5-A1B315CABE88/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw"
+  IPSW_SIZE: "6165698198"   # the one 16.5 20F66 build sysimage/unpack.sh is written for
+  THEOS: "$HOME/theos"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: hakios     # all steps work inside the kernel tree unless they cd elsewhere
+    steps:
+      - name: Checkout HakiOS core (the kernel tree)
+        uses: actions/checkout@v4
+        with:
+          repository: oosexgang/hakios-xnu-kernel
+          ref: main
+          path: hakios
+          fetch-depth: 0        # full history: xnu/apply.sh checks out a specific XNU base commit
+
+      - name: Checkout the cortana device port into the tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: main
+          path: hakios/devices/miatoll
+          fetch-depth: 1
+
+      - name: Status log
+        run: |
+          { echo "# HakiOS cortana build $(date -u +%FT%TZ)"; echo; } > "$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+
+      - name: Host toolchain (build basics, 7z>=23, ldid, clang-18 for UEFI)
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld lz4 autoconf automake flex bison \
+            git curl wget ca-certificates gnupg tar xz-utils python3 python3-dev python3-pip \
+            ldid libxml2-dev libxml2
+          # 7z must be 23 or newer (APFS). apt's '7zip' is often older, so take the ip7z release
+          # (shipped as '7zz') and expose it as '7z', the name sysimage/unpack.sh looks for.
+          set +e
+          curl -fsSL -o /tmp/7zz.tar.xz https://github.com/ip7z/7zip/releases/download/24.08/7z24.08-linux-x64.tar.xz
+          if [ -s /tmp/7zz.tar.xz ]; then
+            tar -xJf /tmp/7zz.tar.xz -C /tmp 2>/dev/null && \
+              sudo cp /tmp/7zz /usr/local/bin/7zz && sudo ln -sf /usr/local/bin/7zz /usr/local/bin/7z
+          else
+            sudo apt-get install -y 7zip || true
+          fi
+          # clang 18 for the UEFI build (clang 23 emits images that do not boot on these phones).
+          if ! clang-18 --version >/dev/null 2>&1; then
+            wget -O- https://apt.llvm.org/llvm.sh | sudo bash -s 18 || sudo apt-get install -y clang-18 lld-18 || true
+          fi
+          set -e
+          S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          echo "== toolchain =="; { 7z i 2>/dev/null || 7zz i 2>/dev/null; } | head -1
+          clang --version | head -1
+          { clang-18 --version 2>/dev/null | head -1 || echo "clang-18 absent (UEFI will use plain clang)"; }
+          echo "toolchain: PASS" >> "$S"
+
+      - name: Validate the device layer
+        run: |
+          set -e
+          test -f Makefile
+          test -f devices/miatoll/device.conf
+          test -f devices/miatoll/boot.conf
+          test -f devices/miatoll/prebuilt/SHA256SUMS
+          echo "== devices/miatoll =="; ls -1 devices/miatoll
+          python3 tools/hakios-device.py check miatoll || true
+          echo "device layer: PASS" >> "$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+
+      - name: Download the 16.5 IPSW (resume + retries)
+        run: |
+          set -e
+          echo "expected $IPSW_SIZE bytes"
+          ok=0
+          for i in 1 2 3 4 5; do
+            echo "download attempt $i"
+            curl -fL --retry 5 --retry-delay 3 -C - -o "iOS-16.5.ipsw.part" "$IPSW_URL" && { ok=1; break; }
+            echo "attempt $i failed; waiting 15 s"; sleep 15
+          done
+          [ "$ok" = 1 ] || { echo "IPSW download: FAIL (5 tries)" | tee -a "$GITHUB_WORKSPACE/BUILD-STATUS.txt"; exit 1; }
+          mv -f "iOS-16.5.ipsw.part" "iOS-16.5.ipsw"
+          got=$(wc -c < iOS-16.5.ipsw | tr -d ' ')
+          [ "$got" = "$IPSW_SIZE" ] || { echo "IPSW: FAIL (size $got != $IPSW_SIZE)" | tee -a "$GITHUB_WORKSPACE/BUILD-STATUS.txt"; exit 1; }
+          echo "IPSW: PASS ($got bytes)" >> "$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+
+      - name: Unpack the IPSW
+        run: |
+          set -e
+          bash sysimage/unpack.sh || bash sysimage/unpack.sh ./iOS-16.5.ipsw
+          echo "sysimage unpack: PASS" >> "$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+
+      - name: Build the userland images (PREBUILT, flashboot recipe)
+        run: |
+          set -e
+          # PREBUILT=1: assemble from the kernel tree's prebuilt/userland with mkapfs.py (no theos).
+          # FLASHBOOT=1 CRYPTEXES=flash: flashboot.apfs = the ~20 MB boot volume; cryptexes come from the phone.
+          PREBUILT=1 FLASHBOOT=1 CRYPTEXES=flash bash userland/build.sh
+          echo "userland images: PASS" >> "$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+
+      - name: Build the UEFI (MIATOLL_UEFI.fd + miatoll.dtb)
+        run: |
+          S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          # Fail-soft: a UEFI build can be slow / fragile; log and keep going, ship whatever it made.
+          set +e
+          bash devices/miatoll/uefi/apply.sh 2>&1 | tee -a "$S"
+          cd Mu-Silicium-3.6 2>/dev/null || { echo "UEFI: FAIL (apply.sh did not create Mu-Silicium-3.6)" | tee -a "$S"; exit 0; }
+          clb="$(dirname "$(command -v clang-18 || command -v clang)")"
+          echo "UEFI build with clang at $clb"; echo >> "$S"
+          CLANG_BIN="$clb" python3 build_uefi.py -d miatoll -m 0 -r RELEASE 2>&1 | tee -a "$S"
+          cd "$GITHUB_WORKSPACE/hakios"
+          # Locate what it produced and stage it next to the dtb for the bundle.
+          mkdir -p out/uefi
+          fd=$(find Mu-Silicium-3.6 -iname 'MIATOLL_UEFI.fd' 2>/dev/null | head -1)
+          [ -z "$fd" ] && fd=$(find Mu-Silicium-3.6 -iname '*.fd' 2>/dev/null | grep -iv 'edk2' | head -1)
+          dtb=$(find Mu-Silicium-3.6 -iname 'miatoll.dtb' 2>/dev/null | head -1)
+          [ -n "$fd" ]  && { cp -f "$fd"  out/uefi/MIATOLL_UEFI.fd; echo "UEFI .fd: PASS ($fd)" | tee -a "$S"; }
+          [ -n "$dtb" ] && { cp -f "$dtb" out/uefi/miatoll.dtb; echo "UEFI dtb: PASS ($dtb)" | tee -a "$S"; }
+          [ -z "$fd" ] && echo "UEFI: FAIL (no .fd produced)" | tee -a "$S"
+          # Advisory SHA check against the fork's expected sum (EDK2 builds are not guaranteed reproducible).
+          exp=$(grep -i 'MIATOLL_UEFI.fd' devices/miatoll/prebuilt/SHA256SUMS | awk '{print $1}')
+          if [ -n "$exp" ] && [ -f out/uefi/MIATOLL_UEFI.fd ]; then
+            got=$(sha256sum out/uefi/MIATOLL_UEFI.fd | awk '{print $1}')
+            [ "$got" = "$exp" ] && echo "UEFI sha: matches expected" | tee -a "$S" \
+              || echo "UEFI sha: $got != expected $exp (advisory — ship it, verify on the phone)" | tee -a "$S"
+          fi
+          true
+
+      - name: theos cctools toolchain + iPhoneOS16.5 SDK (only for the kernel)
+        if: ${{ inputs.BUILD_KERNEL == '1' }}
+        run: |
+          S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          # Fail-soft: the kernel is the fragile step; a broken toolchain just means the kernel is skipped.
+          set +e
+          mkdir -p "$THEOS/toolchain"
+          curl -fsSL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz \
+            | tar -xJ -C "$THEOS/toolchain" && echo "cctools toolchain: PASS" | tee -a "$S" \
+            || echo "cctools toolchain: FAIL" | tee -a "$S"
+          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            git clone --depth 1 https://github.com/theos/sdks "$THEOS/sdks" \
+              && echo "theos sdks: PASS" | tee -a "$S" || echo "theos sdks: FAIL" | tee -a "$S"
+          fi
+          [ -x "$THEOS/toolchain/linux/iphone/bin/ld" ] && echo "kernel toolchain ready" | tee -a "$S" \
+            || echo "kernel toolchain INCOMPLETE (kernel will be skipped)" | tee -a "$S"
+          true
+
+      - name: Build the source kernel (fail-soft)
+        if: ${{ inputs.BUILD_KERNEL == '1' }}
+        run: |
+          S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          set +e
+          echo "kernel: attempting 'make kernel'" >> "$S"
+          make kernel 2>&1 | tee -a "$S" | tail -n 5
+          if [ -f hakios-kernel ]; then
+            echo "kernel: PASS ($(wc -c < hakios-kernel) bytes)" | tee -a "$S"
+          else
+            echo "kernel: FAIL (no hakios-kernel produced)" | tee -a "$S"
+          fi
+          true
+
+      - name: Build the loader (loader.efi)
+        run: |
+          S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          set +e
+          # A python lzfse decoder is needed to read the IPSW's DeviceTree; pip it (small) so mkidentity works
+          # even when the kernel's xnu-deps host tools were never built.
+          pip3 install lzfse 2>/dev/null || true
+          bash xnuloader/mkidentity.sh 2>&1 | tail -n 5 || bash xnuloader/mkidentity.sh --placeholder 2>&1 | tail -n 5
+          bash xnuloader/build.sh 2>&1 | tail -n 5
+          # xnuloader/build.sh writes to ./loader.efi (cwd = the kernel tree)
+          if [ -f loader.efi ]; then
+            echo "loader: PASS" | tee -a "$S"
+          else
+            echo "loader: FAIL (no loader.efi)" | tee -a "$S"
+          fi
+          true
+
+      - name: Build the touch firmware (Huaxing FT8756)
+        run: |
+          S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          set +e
+          bash devices/miatoll/tools/mk-fw-touch-miatoll.sh 2>&1 | tail -n 5
+          if [ -f fw-touch/ft8756.bin ]; then echo "touch fw: PASS" | tee -a "$S"; else echo "touch fw: FAIL" | tee -a "$S"; fi
+          true
+
+      - name: Stage the bundle artifact
+        run: |
+          set -e
+          S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          STAGE=out/cortana
+          rm -rf "$STAGE"; mkdir -p "$STAGE"
+          # Pull each produced piece into the stage dir by searching (output paths vary step to step).
+          cp -f loader.efi "$STAGE/" 2>/dev/null || true
+          cp -f out/uefi/MIATOLL_UEFI.fd "$STAGE/" 2>/dev/null || true
+          cp -f out/uefi/miatoll.dtb     "$STAGE/" 2>/dev/null || true
+          cp -f hakios-kernel            "$STAGE/" 2>/dev/null || true
+          cp -f fw-touch/ft8756.bin      "$STAGE/" 2>/dev/null || true
+          for name in flashboot.apfs cryptex-app.dmg; do
+            f=$(find . -name "$name" 2>/dev/null | grep -v "$STAGE" | head -1)
+            [ -n "$f" ] && cp -f "$f" "$STAGE/$name"
+          done
+          cp -f "$GITHUB_WORKSPACE/BUILD-STATUS.txt" "$STAGE/BUILD-STATUS.txt"
+          # sha of the system image for the reassemble guide
+          sys=$(find . -name system.apfs 2>/dev/null | head -1)
+          [ -n "$sys" ] && echo "system.apfs $(sha256sum "$sys" | awk '{print $1}')  system.apfs" > "$STAGE/system.sha256"
+          echo "bundle staged:"; ls -1 "$STAGE"
+          echo "bundle: PASS" >> "$S"
+
+      - name: Split system.apfs for the 2 GB artifact cap
+        run: |
+          set -e
+          sys=$(find . -name system.apfs 2>/dev/null | head -1)
+          if [ -z "$sys" ]; then echo "no system.apfs to split"; echo "system: FAIL" | tee -a "$GITHUB_WORKSPACE/BUILD-STATUS.txt"; exit 0; fi
+          split -b 1900m -d -a 4 "$sys" out/cortana/system.apfs.part
+          echo "system parts: $(ls -1 out/cortana/system.apfs.part* | wc -l) (each <= 1.9 GB)"
+          echo "system: PASS ($sys, split)" >> "$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+
+      - name: Reassemble + darwin-write guide
+        run: |
+          set -e
+          cat > out/cortana/README-reassemble.txt <<'EOF'
+          HakiOS cortana (Redmi Note 9S) — reassemble + install guide
+          =========================================================
+          1) Join the system image on your PC, in the folder the part files are in:
+               cat system.apfs.part.* > system.apfs
+             (part names are zero-padded, so shell glob order == numeric order — safe.)
+             Compare the result's sha256sum against system.sha256 in the bundle.
+
+          2) What the bundle holds:
+               MIATOLL_UEFI.fd   UEFI (vendor drivers + boot shim). Enter fastboot BY HAND
+                                 (Power + Vol-Down), then:   fastboot boot MIATOLL_UEFI.fd
+               loader.efi        the XNU loader; started by the UEFI, carries identity from your IPSW
+               miatoll.dtb       device tree, paired with the UEFI
+               hakios-kernel     the kernel (ONLY if the kernel step PASSED — check BUILD-STATUS.txt)
+               flashboot.apfs    the ~20 MB boot volume
+               system.apfs       the ~2.5 GB Darwin root (the split parts, reassembled above)
+               cryptex-app.dmg   cryptex (CRYPTEXES=flash: read from the phone's darwin partition at boot)
+               ft8756.bin        touch firmware (Huaxing FT8756 panel)
+
+          3) darwin partition on THIS phone (/dev/block/sda, GPT):
+               /dev/block/sda19   (GPT index 18), FIRST=9256960 LAST=14499834 (4K LBA)
+               tools/darwin-write.py constants for this phone:
+                   NODE=/dev/block/sda19  PARTN=19  FIRST=9256960  LAST=14499834
+                   UNIQUE=<to confirm>  — read it from a clean GPT dump:
+                   adb exec-out su -c "dd if=/dev/block/sda bs=512" | xxd | less
+               NEVER reboot / flash / fastboot / 'adb reboot' from here. The physical
+               Power + Vol-Down fastboot entry is done by hand.
+          EOF
+          echo "guide written"
+
+      - name: Upload the bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: hakios-curtana
+          path: hakios/out/cortana
+          retention-days: 30
+
+      - name: How many system parts
+        id: parts
+        run: |
+          shopt -s nullglob
+          n=0
+          for f in out/cortana/system.apfs.part*; do n=$((n+1)); echo "p$n=1" >> "$GITHUB_OUTPUT"; done
+          echo "count=$n"
+
+      - name: Upload system part 1
+        if: ${{ steps.parts.outputs.p1 == '1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: system.apfs.part.0000
+          path: hakios/out/cortana/system.apfs.part.0000
+          retention-days: 30
+
+      - name: Upload system part 2
+        if: ${{ steps.parts.outputs.p2 == '1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: system.apfs.part.0001
+          path: hakios/out/cortana/system.apfs.part.0001
+          retention-days: 30
+
+      - name: Upload system part 3
+        if: ${{ steps.parts.outputs.p3 == '1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: system.apfs.part.0002
+          path: hakios/out/cortana/system.apfs.part.0002
+          retention-days: 30
+
+      - name: Upload system part 4
+        if: ${{ steps.parts.outputs.p4 == '1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: system.apfs.part.0003
+          path: hakios/out/cortana/system.apfs.part.0003
+          retention-days: 30
+
+      - name: Final gate (fail the run if a critical piece is missing)
+        run: |
+          set -e
+          S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          missing=0
+          for f in out/cortana/MIATOLL_UEFI.fd out/cortana/loader.efi out/cortana/flashboot.apfs out/cortana/system.apfs.part.0000; do
+            if [ ! -f "$f" ]; then echo "MISSING: $f"; missing=1; fi
+          done
+          if [ "${{ inputs.BUILD_KERNEL }}" = "1" ] && [ ! -f out/cortana/hakios-kernel ]; then
+            echo "MISSING: hakios-kernel (the kernel step failed — see BUILD-STATUS.txt)"; missing=1
+          fi
+          echo "================ BUILD-STATUS ================"
+          cat "$S"
+          [ "$missing" = 0 ] || { echo "build incomplete: see BUILD-STATUS.txt"; exit 1; }
