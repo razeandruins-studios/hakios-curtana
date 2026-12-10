@@ -176,13 +176,15 @@ jobs:
           # from nuget.org fine. Retry only as a safety net; stop as soon as the .fd appears.
           sudo apt-get install -y nasm mono-devel 2>/dev/null || true
           AZURE_FEED="https://pkgs.dev.azure.com/projectmu/mu/_packaging/Basetools-Binary/nuget/v3/index.json"
-          nuget_xml='<?xml version="1.0" encoding="utf-8"?>
-<configuration>
-  <packageSources>
-    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
-    <add key="mu-Basetools-Binary" value="'"$AZURE_FEED"'" />
-  </packageSources>
-</configuration>'
+          # Build the XML in pieces so every line stays indented inside the 'run: |' block. A line at
+          # column 0 would terminate the YAML block scalar and make GitHub drop the whole workflow's
+          # triggers (symptom: the workflow list falls back to the file path as the name, and the
+          # dispatch endpoint 422s with "does not have workflow_dispatch trigger").
+          XML='<?xml version="1.0" encoding="utf-8"?><configuration><packageSources>'
+          XML="$XML<add key=\"nuget.org\" value=\"https://api.nuget.org/v3/index.json\" />"
+          XML="$XML<add key=\"mu-Basetools-Binary\" value=\"$AZURE_FEED\" />"
+          XML="$XML</packageSources></configuration>"
+          nuget_xml="$XML"
           # NuGet walks up from CWD for nuget.config, and reads the per-user config on Linux; the SDE's
           # BaseTools NuGet handler may run from the EDK2 tree, so write all three plausible locations.
           printf '%s\n' "$nuget_xml" > nuget.config
