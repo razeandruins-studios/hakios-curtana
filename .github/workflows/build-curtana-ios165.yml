@@ -467,6 +467,41 @@ jobs:
           path: hakios/out/cortana/system.apfs.part.0003
           retention-days: 30
 
+      # Tiny companion artifact: just the UEFI + dtb + loader (a few MB). Lets the phone test
+      # "does MIATOLL_UEFI.fd come up on this exact phone" (fastboot boot) WITHOUT paying for the
+      # 2.4 GB system image. Download this first; only pull the full hakios-curtana bundle after
+      # the .fd is confirmed to boot. If the .fd is what needs fixing, re-uploading this small
+      # piece is cheap — never the 2 GB root.
+      - name: Stage + upload the small UEFI probe artifact
+        if: always()
+        run: |
+          set -e
+          P=out/uefiprobe
+          rm -rf "$P"; mkdir -p "$P"
+          for f in MIATOLL_UEFI.fd miatoll.dtb loader.efi README-reassemble.txt BUILD-STATUS.txt; do
+            cp -f "out/cortana/$f" "$P/" 2>/dev/null || true
+          done
+          cat > "$P/PROBE.txt" <<'EOF'
+          UEFI probe — test the .fd on the phone WITHOUT downloading the 2.4 GB root.
+          1) On the phone, enter fastboot BY HAND: hold Power + Vol-Down (do NOT use
+             'adb reboot bootloader' or any adb/fastboot write command).
+          2) On the PC, from this folder:   fastboot boot MIATOLL_UEFI.fd
+          3) Watch the phone: if the UEFI + loader come up, the .fd boots on this phone.
+             Nothing is flashed; a plain reboot returns the phone to Android.
+          A green .fd here = safe to download the full hakios-curtana bundle for the
+          complete session.
+          EOF
+          echo "probe staged:"; ls -1 "$P"
+          echo "uefi-probe: staged ($(du -sh "$P" | cut -f1))" | tee -a "$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+
+      - name: Upload the small UEFI probe artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-probe
+          path: hakios/out/uefiprobe
+          retention-days: 30
+
       - name: Final gate (fail the run if a critical piece is missing)
         run: |
           set -e
