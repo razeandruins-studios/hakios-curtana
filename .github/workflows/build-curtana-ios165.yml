@@ -264,6 +264,12 @@ jobs:
           dtb=$(find Mu-Silicium-3.6 -iname 'miatoll.dtb' 2>/dev/null | head -1)
           [ -n "$fd" ]  && { cp -f "$fd"  out/uefi/MIATOLL_UEFI.fd; echo "UEFI .fd: PASS ($fd)" | tee -a "$S"; }
           [ -n "$dtb" ] && { cp -f "$dtb" out/uefi/miatoll.dtb; echo "UEFI dtb: PASS ($dtb)" | tee -a "$S"; }
+          # The PBL-boot target: build_uefi.py's create_android_boot_img writes
+          # Mu-miatoll-0.img (BootShim + FV, gzip per miatoll.toml, dtb appended, Android boot
+          # header v1). This — not the bare FV — is what `fastboot boot` must take.
+          img=$(find Mu-Silicium-3.6 -maxdepth 1 -iname 'Mu-miatoll-0.img' 2>/dev/null | head -1)
+          [ -n "$img" ] && { cp -f "$img" out/uefi/Mu-miatoll-0.img; echo "UEFI boot img: PASS ($img, $(wc -c < out/uefi/Mu-miatoll-0.img) bytes)" | tee -a "$S"; }
+          [ -z "$img" ] && echo "UEFI boot img: MISSING (Mu-miatoll-0.img not produced — the PBL-boot target; check the UEFI log)" | tee -a "$S"
           [ -z "$fd" ] && echo "UEFI: FAIL (no .fd produced)" | tee -a "$S"
           # Advisory SHA check against the fork's expected sum (EDK2 builds are not guaranteed reproducible).
           exp=$(grep -i 'MIATOLL_UEFI.fd' devices/miatoll/prebuilt/SHA256SUMS | awk '{print $1}')
@@ -365,6 +371,7 @@ jobs:
           cp -f xnuloader/loader.efi "$STAGE/loader.efi" 2>/dev/null || true
           cp -f out/uefi/MIATOLL_UEFI.fd "$STAGE/" 2>/dev/null || true
           cp -f out/uefi/miatoll.dtb     "$STAGE/" 2>/dev/null || true
+          cp -f out/uefi/Mu-miatoll-0.img "$STAGE/" 2>/dev/null || true
           cp -f hakios-kernel            "$STAGE/" 2>/dev/null || true
           cp -f fw-touch/ft8756.bin      "$STAGE/" 2>/dev/null || true
           for name in flashboot.apfs cryptex-app.dmg; do
@@ -399,8 +406,11 @@ jobs:
              Compare the result's sha256sum against system.sha256 in the bundle.
 
           2) What the bundle holds:
-               MIATOLL_UEFI.fd   UEFI (vendor drivers + boot shim). Enter fastboot BY HAND
-                                 (Power + Vol-Down), then:   fastboot boot MIATOLL_UEFI.fd
+               Mu-miatoll-0.img   THE boot target. BootShim + UEFI FV + dtb under an Android
+                                 boot header. Enter fastboot BY HAND (Power + Vol-Down), then:
+                                 fastboot boot Mu-miatoll-0.img   (NOT the bare .fd — the PBL
+                                 rejects a raw FV and drops back to fastboot: black screen)
+               MIATOLL_UEFI.fd   the UEFI FV alone (reference; not a fastboot target on its own)
                loader.efi        the XNU loader; started by the UEFI, carries identity from your IPSW
                miatoll.dtb       device tree, paired with the UEFI
                hakios-kernel     the kernel (ONLY if the kernel step PASSED — check BUILD-STATUS.txt)
@@ -478,17 +488,28 @@ jobs:
           set -e
           P=out/uefiprobe
           rm -rf "$P"; mkdir -p "$P"
-          for f in MIATOLL_UEFI.fd miatoll.dtb loader.efi README-reassemble.txt BUILD-STATUS.txt; do
+          for f in Mu-miatoll-0.img MIATOLL_UEFI.fd miatoll.dtb loader.efi README-reassemble.txt BUILD-STATUS.txt; do
             cp -f "out/cortana/$f" "$P/" 2>/dev/null || true
           done
           cat > "$P/PROBE.txt" <<'EOF'
-          UEFI probe — test the .fd on the phone WITHOUT downloading the 2.4 GB root.
-          1) On the phone, enter fastboot BY HAND: hold Power + Vol-Down (do NOT use
-             'adb reboot bootloader' or any adb/fastboot write command).
-          2) On the PC, from this folder:   fastboot boot MIATOLL_UEFI.fd
-          3) Watch the phone: if the UEFI + loader come up, the .fd boots on this phone.
-             Nothing is flashed; a plain reboot returns the phone to Android.
-          A green .fd here = safe to download the full hakios-curtana bundle for the
+          UEFI probe — test the PBL-boot image on the phone WITHOUT downloading the 2.4 GB root.
+          THE TARGET IS  Mu-miatoll-0.img   (BootShim + UEFI FV + dtb, Android boot header).
+          NOT MIATOLL_UEFI.fd — the PBL rejects a raw FV and the phone drops back to fastboot
+          (black screen, `fastboot devices` still lists it).
+
+          1) Get back to Android first if it is in fastboot:   fastboot reboot
+          2) On the phone, enter fastboot BY HAND: hold Power + Vol-Down
+             (do NOT use 'adb reboot bootloader' or any adb/fastboot write command).
+          3) On the PC, from this folder:   fastboot boot Mu-miatoll-0.img
+             It transfers the image and boots it. Watch the phone:
+               - a logo / HakiOS splash / any change off the black fastboot screen = the PBL
+                 took the image; if it shows nothing, read back the loader's logdump (step 4).
+          4) The XNU loader writes its log to the phone's logdump partition. From Android:
+             adb shell su -c 'dd if=/dev/block/by-name/logdump bs=512 count=1' | tr -d '\0'
+             (if that path is wrong for miatoll, find it with:  adb shell su -c 'ls /dev/block/by-name'
+              and look for logdump). That log says whether the UEFI/loader came up.
+          5) Nothing is flashed; `fastboot reboot` (or the Power key) returns the phone to Android.
+          A green image here = safe to download the full hakios-curtana bundle for the
           complete session.
           EOF
           echo "probe staged:"; ls -1 "$P"
@@ -507,7 +528,7 @@ jobs:
           set -e
           S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
           missing=0
-          for f in out/cortana/MIATOLL_UEFI.fd out/cortana/loader.efi out/cortana/flashboot.apfs out/cortana/system.apfs.part.0000; do
+          for f in out/cortana/Mu-miatoll-0.img out/cortana/MIATOLL_UEFI.fd out/cortana/loader.efi out/cortana/flashboot.apfs out/cortana/system.apfs.part.0000; do
             if [ ! -f "$f" ]; then echo "MISSING: $f"; missing=1; fi
           done
           if [ "${{ inputs.BUILD_KERNEL }}" = "1" ] && [ ! -f out/cortana/hakios-kernel ]; then
