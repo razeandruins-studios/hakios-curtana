@@ -94,13 +94,19 @@ jobs:
             [ -s /tmp/7zz.tar.xz ] && tar -xJf /tmp/7zz.tar.xz -C /tmp 2>/dev/null && \
               sudo cp /tmp/7zz /usr/local/bin/7zz && sudo ln -sf /usr/local/bin/7zz /usr/local/bin/7z
           fi
-          # clang 18 for the UEFI build (clang 21/23 emit images that do not boot on these phones).
-          # The UEFI step points CLANG_BIN at a symlink dir whose unversioned names are the -18 tools,
-          # so clang-18 must really land on PATH here. Install it and record the outcome in BUILD-STATUS.
+          # clang/llvm 18 for the UEFI build (clang 21/23 emit images that do not boot on these
+          # phones). The UEFI step points CLANG_BIN at /usr/lib/llvm-18/bin/ (a full unversioned
+          # tool dir), so clang-18/llvm-18 must actually install here. apt has them on ubuntu-latest;
+          # if not, add the apt.llvm.org repo. No piping to tail around the installers, so a
+          # non-zero exit is visible and the fallback still runs.
           if ! command -v clang-18 >/dev/null 2>&1; then
             echo "installing LLVM 18 (clang-18) for the UEFI build..." | tee -a "$S"
-            wget -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh && sudo bash /tmp/llvm.sh 18 2>&1 | tail -n 4 \
-              || sudo apt-get install -y clang-18 llvm-18 lld-18 2>&1 | tail -n 4 || true
+            if ! sudo apt-get install -y clang-18 llvm-18 lld-18; then
+              echo "clang-18 not in default apt; adding apt.llvm.org repo..." | tee -a "$S"
+              sudo apt-get install -y wget ca-certificates
+              wget -O /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+              sudo bash /tmp/llvm.sh 18
+            fi
           fi
           # Mu-Silicium's UEFI make calls unversioned 'llvm-objcopy'/'llvm-ar'/'llvm-strip', but on
           # Ubuntu those only exist as versioned tools (llvm-objcopy-18, ...). Add the llvm tools
@@ -216,27 +222,31 @@ jobs:
           else
             echo "mu_nasm cache already present: $NGC/mu_nasm"
           fi
-          # The SDE concatenates CLANG_BIN + the unversioned tool name with NO separating slash
-          # (apply.sh documents the contract as CLANG_BIN=<llvm-18>/bin/), so CLANG_BIN must carry a
-          # trailing slash, and its unversioned names must be the LLVM-18 tools. Build a dedicated
-          # dir symlinking the unversioned names to the -18 versions; the apt 'clang'/'lld' on the
-          # runner may be a version that builds images which do not boot, and unversioned lld-link
-          # may not be on PATH at all.
-          CLBIN="$GITHUB_WORKSPACE/llvm18bin"
-          rm -rf "$CLBIN"; mkdir -p "$CLBIN"
-          LLVM18_DIR="/usr/lib/llvm-18/bin/"
-          # For each unversioned tool name the EDK2 build invokes, prefer the version-18 tool:
-          # versioned name on PATH, then the unversioned names inside the llvm-18 toolchain dir,
-          # then unversioned on PATH as a last resort (a newer clang whose images may not boot).
-          for t in clang clang++ lld-link ld.lld llvm-ar llvm-objcopy llvm-strip llvm-ld llvm-ranlib; do
-            src=$(command -v "${t}-18" || true)
-            [ -z "$src" ] && [ -e "${LLVM18_DIR}${t}" ] && src="${LLVM18_DIR}${t}"
-            [ -z "$src" ] && src=$(command -v "$t" || true)
-            [ -n "$src" ] && ln -sf "$src" "$CLBIN/$t"
-          done
-          clb="$CLBIN/"
-          clbv=$( "$CLBIN/clang" --version 2>/dev/null | head -1 || echo "clang MISSING in CLBIN — UEFI build will fail" )
-          echo "CLANG_BIN dir: $clb (llvm-18 dir: $([ -d /usr/lib/llvm-18/bin ] && echo present || echo ABSENT)) -> $(ls -1 "$CLBIN" | tr '\n' ' ')"
+          # CLANG_BIN: the EDK2 make builds every tool path as "$(CLANG_BIN)<tool>" (e.g.
+          # "$(CLANG_BIN)clang", "$(CLANG_BIN)llvm-lib", "$(CLANG_BIN)lld-link") — a plain string
+          # append, NO separating slash. So CLANG_BIN must end with '/', and its dir must contain
+          # the unversioned names of a version-18 toolchain. apply.sh documents this as
+          # CLANG_BIN=<llvm-18>/bin/. Point it straight at /usr/lib/llvm-18/bin (a complete,
+          # unversioned tool dir), not a hand-built symlink list (which misses tools EDK2 calls
+          # and produces "llvm18bin/llvm-lib: not found" -> Error 127). Fall back to a symlink
+          # dir only if the real dir is missing.
+          LLVM18_DIR="/usr/lib/llvm-18/bin"
+          if [ -d "$LLVM18_DIR" ]; then
+            clb="$LLVM18_DIR/"
+          else
+            echo "llvm-18 toolchain dir $LLVM18_DIR ABSENT; falling back to a symlink dir of -18 tools" | tee -a "$S"
+            CLBIN="$GITHUB_WORKSPACE/llvm18bin"
+            rm -rf "$CLBIN"; mkdir -p "$CLBIN"
+            for t in clang clang++ lld-link ld.lld llvm-ar llvm-lib llvm-objcopy llvm-strip llvm-ranlib llvm-nm llvm-size; do
+              src=$(command -v "${t}-18" || true)
+              [ -z "$src" ] && [ -e "${LLVM18_DIR}/${t}" ] && src="${LLVM18_DIR}/${t}"
+              [ -z "$src" ] && src=$(command -v "$t" || true)
+              [ -n "$src" ] && ln -sf "$src" "$CLBIN/$t"
+            done
+            clb="$CLBIN/"
+          fi
+          clbv=$( "$clb"clang --version 2>/dev/null | head -1 || echo "clang MISSING at $clb — UEFI build will fail" )
+          echo "CLANG_BIN: $clb"
           echo "CLANG_BIN clang: $clbv" | tee -a "$S"
           echo "UEFI build with clang at $clb (nasm: $(command -v nasm || echo absent), mono: $(command -v mono || echo 'ABSENT'), nuget config: $(ls -1 nuget.config 2>/dev/null || echo none))"; echo >> "$S"
           for attempt in 1 2 3; do
