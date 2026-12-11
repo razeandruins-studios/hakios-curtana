@@ -168,12 +168,13 @@ jobs:
           # --break-system-packages: the runner's python3 is PEP-668 "externally managed".
           pip3 install --break-system-packages -r pip-requirements.txt 2>&1 | tail -n 4
           echo "== pip-requirements =="; cat pip-requirements.txt | grep -vE '^\s*#|^$'
-          # mu_nasm@20016.1.1 is NOT on nuget.org (only 2.13.3/2.14.2/2.15.5 there). It lives on the
-          # Azure DevOps feed Basetools-Binary (flat2 index lists 20016.1.1). The SDE's NuGet client only
-          # sees nuget.org by default, so it can never find it — that's why mono alone didn't fix it.
-          # Point NuGet at BOTH feeds with a nuget.config at the build root (and $HOME) and install mono
-          # so 'mono NuGet.exe' can run on Linux. mu_nasm is the only NuGet-type dep; the other 3 verify
-          # from nuget.org fine. Retry only as a safety net; stop as soon as the .fd appears.
+          # mu_nasm@20016.1.1 is NOT on nuget.org (only 2.13.3/2.14.2/2.15.5 there); it lives on the
+          # Azure DevOps feed Basetools-Binary. The SDE's NuGet client keeps failing to 'nuget install'
+          # it from that feed. The deterministic fix is not to fix the feed but to make the SDE not need
+          # it: pre-seed the NuGet global-packages cache (~/.nuget/packages/mu_nasm/20016.1.1) so the
+          # SDE's cache check short-circuits the install. Keep mono-devel + nasm (the cache check runs
+          # 'mono NuGet.exe locals'), and a nuget.config listing both feeds as a backstop. Retry loop is
+          # a further safety net; stop as soon as the .fd appears.
           sudo apt-get install -y nasm mono-devel 2>/dev/null || true
           AZURE_FEED="https://pkgs.dev.azure.com/projectmu/mu/_packaging/Basetools-Binary/nuget/v3/index.json"
           # Build the XML in pieces so every line stays indented inside the 'run: |' block. A line at
@@ -190,7 +191,27 @@ jobs:
           printf '%s\n' "$nuget_xml" > nuget.config
           mkdir -p "$HOME/.nuget/NuGet" && printf '%s\n' "$nuget_xml" > "$HOME/.nuget/NuGet/NuGet.Config"
           [ -d Mu_Basecore/BaseTools ] && printf '%s\n' "$nuget_xml" > Mu_Basecore/BaseTools/nuget.config
-          echo "nuget.config written (sources: nuget.org + mu-Basetools-Binary); mu_nasm@20016.1.1 is on the Azure feed"
+          echo "nuget.config written (sources: nuget.org + mu-Basetools-Binary)"
+          # DETERMINISTIC BYPASS: the SDE's nuget_dependency.py checks the NuGet global-packages cache
+          # FIRST (mono 'NuGet.exe locals global-packages -list' -> ~/.nuget/packages) and, if the package
+          # is already there, copies it from disk and SKIPS the network 'nuget install' (the step that
+          # keeps failing against the Azure feed). So pre-seed that cache by unzipping the nupkg payload
+          # into ~/.nuget/packages/mu_nasm/20016.1.1/ (its content folder is mu_nasm/<OS>/nasm|ndisasm)
+          # and make the host binaries executable. No feed/credential discovery needed afterwards.
+          AZFEED_NUPKG="https://pkgs.dev.azure.com/projectmu/mu/_packaging/Basetools-Binary/nuget/v3/flat2/mu_nasm/20016.1.1/mu_nasm.20016.1.1.nupkg"
+          NGC="$HOME/.nuget/packages/mu_nasm/20016.1.1"
+          if [ ! -d "$NGC/mu_nasm" ]; then
+            nupkg="$PWD/mu_nasm.20016.1.1.nupkg"
+            if curl -fsSL "$AZFEED_NUPKG" -o "$nupkg"; then
+              rm -rf "$NGC"; mkdir -p "$NGC"; unzip -o -q "$nupkg" -d "$NGC" && chmod -R +x "$NGC/mu_nasm" 2>/dev/null
+              echo "seeded NuGet global cache -> $NGC/mu_nasm: $(ls -1 "$NGC/mu_nasm" 2>/dev/null | tr '\n' ' ')"
+            else
+              echo "WARN: mu_nasm nupkg fetch failed; the SDE will fall back to a live nuget install"
+            fi
+            echo "mu_nasm cache seed: $( [ -d "$NGC/mu_nasm" ] && echo OK || echo MISSING )" >> "$S"
+          else
+            echo "mu_nasm cache already present: $NGC/mu_nasm"
+          fi
           clb="$(dirname "$(command -v clang-18 || command -v clang)")"
           echo "UEFI build with clang at $clb (nasm: $(command -v nasm || echo absent), mono: $(command -v mono || echo 'ABSENT'), nuget config: $(ls -1 nuget.config 2>/dev/null || echo none))"; echo >> "$S"
           for attempt in 1 2 3; do
