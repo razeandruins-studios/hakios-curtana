@@ -353,6 +353,68 @@ jobs:
           fi
           true
 
+      - name: Build the resident loader image (Mu-miatoll-usb.img)
+        run: |
+          S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
+          set +e
+          cd "$GITHUB_WORKSPACE/hakios"
+          mkdir -p out
+          mu="Mu-Silicium-3.6"
+          # Prerequisites: the mu-silicium tree (BootShim, FV, dtb, ramdisk, mkbootimg) from the UEFI
+          # step, and the loader from the loader step.
+          [ -d "$mu/BootShim" ]       || { echo "resident img: FAIL (no $mu tree — the UEFI step did not run)" | tee -a "$S"; exit 0; }
+          [ -f xnuloader/loader.efi ] || { echo "resident img: FAIL (no xnuloader/loader.efi — the loader step did not run)" | tee -a "$S"; exit 0; }
+          FV="$mu/Build/miatollPkg/RELEASE_CLANGPDB/FV/MIATOLL_UEFI.fd"
+          [ -f "$FV" ] || FV=$(find "$mu" -iname 'MIATOLL_UEFI.fd' 2>/dev/null | head -1)
+          [ -f "$FV" ] || { echo "resident img: FAIL (no MIATOLL_UEFI.fd)" | tee -a "$S"; exit 0; }
+          # 1) XNUP payload = loader.efi + usb=1 (the RESIDENT, USB-protocol variant: the kernel and
+          #    the system image are streamed in over USB afterwards, so neither is baked in here).
+          python3 xnuloader/mkpayload.py -o out/usb-payload.bin loader.efi=xnuloader/loader.efi --usb | tee -a "$S"
+          [ -s out/usb-payload.bin ] || { echo "resident img: FAIL (mkpayload produced nothing)" | tee -a "$S"; exit 0; }
+          # 2) Rebuild the BootShim WITH the payload-copy block. PAYLOAD_BASE = miatoll's "XNU Payload"
+          #    memory region (0xB0000000, per the fork's MemoryMapLib patch). The payload-less build ran
+          #    bare 'make' (block compiled out), so force a clean rebuild or the stale no-payload
+          #    BootShim.bin is reused. CC is left to the Makefile default (clang) so the shim stays the
+          #    proven one plus the payload block.
+          rm -f "$mu/BootShim/BootShim.elf" "$mu/BootShim/BootShim.bin"
+          make -C "$mu/BootShim" REQUIRES_KERNEL_HEADER=1 FD_BASE=0x9fd00000 FD_SIZE=0x200000 \
+            CFLAGS="--target=aarch64-linux-gnu -DPAYLOAD_BASE=0xb0000000" | tee -a "$S"
+          [ -f "$mu/BootShim/BootShim.bin" ] || { echo "resident img: FAIL (BootShim.bin not rebuilt)" | tee -a "$S"; exit 0; }
+          # 3) Assemble the payload-carrying Android boot image: exactly build_uefi.py's
+          #    create_android_boot_img (shim + FV -> gzip -> + dtb -> mkbootimg), with the XNUP
+          #    container appended inside the gzip so the BootShim copies it to PAYLOAD_BASE.
+          python3 - "$mu" "$FV" out/usb-payload.bin out/Mu-miatoll-usb.img <<'PY' > /tmp/imgbuild.log 2>&1
+          import gzip, os, subprocess, sys
+          mu, fv_path, payload_path, out_img = sys.argv[1:5]
+          shim    = open(os.path.join(mu, 'BootShim', 'BootShim.bin'), 'rb').read()
+          fv      = open(fv_path, 'rb').read()
+          dtb     = open(os.path.join(mu, 'Resources/DTBs/miatoll.dtb'), 'rb').read()
+          ram     = os.path.join(mu, 'Resources/ramdisk')
+          mkimg   = os.path.join(mu, 'Resources/Scripts/mkbootimg.py')
+          payload = open(payload_path, 'rb').read()
+          assert payload[:4] == b'XNUP', 'payload is not an XNUP container'
+          assert len(fv) == 0x200000, 'FV is not 2 MiB: %r' % len(fv)
+          body  = shim + fv + payload
+          blob  = body + b'\0' * (-len(body) % 16)
+          kernel = out_img + '.kernel~'
+          with open(kernel, 'wb') as f:
+              f.write(gzip.compress(blob, 6)); f.write(dtb)
+          try:
+            subprocess.check_call([sys.executable, mkimg, '--kernel', kernel, '--ramdisk', ram,
+                                   '--header_version', '1', '-o', out_img])
+          finally:
+            os.unlink(kernel)
+          print('Mu-miatoll-usb.img: %d bytes (shim %d, FV %d, XNUP %d)' %
+                (os.path.getsize(out_img), len(shim), len(fv), len(payload)))
+          PY
+          cat /tmp/imgbuild.log | tee -a "$S"
+          if [ -f out/Mu-miatoll-usb.img ]; then
+            echo "resident img: PASS (out/Mu-miatoll-usb.img, $(wc -c < out/Mu-miatoll-usb.img) bytes)" | tee -a "$S"
+          else
+            echo "resident img: FAIL (out/Mu-miatoll-usb.img not produced)" | tee -a "$S"
+          fi
+          true
+
       - name: Build the touch firmware (Huaxing FT8756)
         run: |
           S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
@@ -372,6 +434,7 @@ jobs:
           cp -f out/uefi/MIATOLL_UEFI.fd "$STAGE/" 2>/dev/null || true
           cp -f out/uefi/miatoll.dtb     "$STAGE/" 2>/dev/null || true
           cp -f out/uefi/Mu-miatoll-0.img "$STAGE/" 2>/dev/null || true
+          cp -f out/Mu-miatoll-usb.img   "$STAGE/" 2>/dev/null || true
           cp -f hakios-kernel            "$STAGE/" 2>/dev/null || true
           cp -f fw-touch/ft8756.bin      "$STAGE/" 2>/dev/null || true
           for name in flashboot.apfs cryptex-app.dmg; do
@@ -406,10 +469,16 @@ jobs:
              Compare the result's sha256sum against system.sha256 in the bundle.
 
           2) What the bundle holds:
-               Mu-miatoll-0.img   THE boot target. BootShim + UEFI FV + dtb under an Android
-                                 boot header. Enter fastboot BY HAND (Power + Vol-Down), then:
-                                 fastboot boot Mu-miatoll-0.img   (NOT the bare .fd — the PBL
-                                 rejects a raw FV and drops back to fastboot: black screen)
+               Mu-miatoll-usb.img THE boot target for the full session. BootShim + UEFI FV + the
+                                 XNU payload (loader.efi + usb=1) + dtb under an Android boot
+                                 header. Enter fastboot BY HAND (Power + Vol-Down), then:
+                                 fastboot boot Mu-miatoll-usb.img  -> the RESIDENT loader stays up
+                                 over USB (check:  fastboot getvar product  -> "xnuloader").
+                                 Then stream the session in:  xl enter, xl ramdisk system.apfs,
+                                 xl run  (see the xl script in the kernel tree). Nothing is
+                                 flashed; a normal reboot returns to Android.
+               Mu-miatoll-0.img   the payload-less image: only the splash then a reset. Used to
+                                 confirm the UEFI comes up on this phone. Fallback reference.
                MIATOLL_UEFI.fd   the UEFI FV alone (reference; not a fastboot target on its own)
                loader.efi        the XNU loader; started by the UEFI, carries identity from your IPSW
                miatoll.dtb       device tree, paired with the UEFI
@@ -488,29 +557,30 @@ jobs:
           set -e
           P=out/uefiprobe
           rm -rf "$P"; mkdir -p "$P"
-          for f in Mu-miatoll-0.img MIATOLL_UEFI.fd miatoll.dtb loader.efi README-reassemble.txt BUILD-STATUS.txt; do
+          for f in Mu-miatoll-usb.img Mu-miatoll-0.img MIATOLL_UEFI.fd miatoll.dtb loader.efi README-reassemble.txt BUILD-STATUS.txt; do
             cp -f "out/cortana/$f" "$P/" 2>/dev/null || true
           done
           cat > "$P/PROBE.txt" <<'EOF'
-          UEFI probe — test the PBL-boot image on the phone WITHOUT downloading the 2.4 GB root.
-          THE TARGET IS  Mu-miatoll-0.img   (BootShim + UEFI FV + dtb, Android boot header).
-          NOT MIATOLL_UEFI.fd — the PBL rejects a raw FV and the phone drops back to fastboot
-          (black screen, `fastboot devices` still lists it).
+          Probe — test the RESIDENT loader on the phone WITHOUT re-downloading the 2.4 GB root.
+          THE TARGET IS  Mu-miatoll-usb.img   (BootShim + UEFI FV + XNU payload + dtb, Android
+          boot header). Its payload carries loader.efi + usb=1, so it starts the RESIDENT loader
+          over USB instead of the diagnostics-only path.
+          (Mu-miatoll-0.img is the payload-less image: just the splash then a reset — already
+          confirmed. It is kept here only as a fallback reference.)
+          NOT MIATOLL_UEFI.fd — the PBL rejects a raw FV and the phone drops back to fastboot.
 
           1) Get back to Android first if it is in fastboot:   fastboot reboot
           2) On the phone, enter fastboot BY HAND: hold Power + Vol-Down
              (do NOT use 'adb reboot bootloader' or any adb/fastboot write command).
-          3) On the PC, from this folder:   fastboot boot Mu-miatoll-0.img
-             It transfers the image and boots it. Watch the phone:
-               - a logo / HakiOS splash / any change off the black fastboot screen = the PBL
-                 took the image; if it shows nothing, read back the loader's logdump (step 4).
-          4) The XNU loader writes its log to the phone's logdump partition. From Android:
-             adb shell su -c 'dd if=/dev/block/by-name/logdump bs=512 count=1' | tr -d '\0'
-             (if that path is wrong for miatoll, find it with:  adb shell su -c 'ls /dev/block/by-name'
-              and look for logdump). That log says whether the UEFI/loader came up.
-          5) Nothing is flashed; `fastboot reboot` (or the Power key) returns the phone to Android.
-          A green image here = safe to download the full hakios-curtana bundle for the
-          complete session.
+          3) On the PC, from this folder:   fastboot boot Mu-miatoll-usb.img
+             It transfers the image and boots it. The resident loader stays up over USB.
+          4) Confirm it came up (this replaces the old "watch the splash"):
+               fastboot getvar product
+             -> "product: xnuloader"  = the RESIDENT loader is running.
+                ("18a9be3e" / stock fastboot, or no answer = it did not come up.)
+          5) From here the real session streams the kernel + your already-downloaded system.apfs
+             into RAM over USB (xl enter / xl ramdisk system.apfs / xl run). Nothing is flashed;
+             'fastboot reboot' (or the Power key) returns the phone to Android.
           EOF
           echo "probe staged:"; ls -1 "$P"
           echo "uefi-probe: staged ($(du -sh "$P" | cut -f1))" | tee -a "$GITHUB_WORKSPACE/BUILD-STATUS.txt"
@@ -528,7 +598,7 @@ jobs:
           set -e
           S="$GITHUB_WORKSPACE/BUILD-STATUS.txt"
           missing=0
-          for f in out/cortana/Mu-miatoll-0.img out/cortana/MIATOLL_UEFI.fd out/cortana/loader.efi out/cortana/flashboot.apfs out/cortana/system.apfs.part.0000; do
+          for f in out/cortana/Mu-miatoll-usb.img out/cortana/Mu-miatoll-0.img out/cortana/MIATOLL_UEFI.fd out/cortana/loader.efi out/cortana/flashboot.apfs out/cortana/system.apfs.part.0000; do
             if [ ! -f "$f" ]; then echo "MISSING: $f"; missing=1; fi
           done
           if [ "${{ inputs.BUILD_KERNEL }}" = "1" ] && [ ! -f out/cortana/hakios-kernel ]; then
