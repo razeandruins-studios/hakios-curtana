@@ -342,6 +342,15 @@ jobs:
           # Capture the full build into BUILD-STATUS so a failure is diagnosable from the artifact.
           bash xnuloader/mkidentity.sh > /tmp/loader-mkidentity.log 2>&1 || bash xnuloader/mkidentity.sh --placeholder > /tmp/loader-mkidentity.log 2>&1
           echo "== loader mkidentity =="; tail -n 6 /tmp/loader-mkidentity.log | tee -a "$S"
+          # miatoll (Curtana) layer: loader.c still carries the redwood/QEMU assumptions.
+          # Two of them fault on this phone: PAYLOAD_BASE 0xF0000000 (miatoll's memory map puts
+          # the "XNU Payload" region at 0xB0000000, see uefi/mu-silicium-3.6.patch; boot.conf),
+          # and the QEMU-only ramfb shim, which pokes QEMU's fw_cfg MMIO at 0x09020000 (a
+          # synchronous exception on sm7125, before the loader's own exception hook). Patch both.
+          sed -i 's/0xF0000000/0xB0000000/' xnuloader/loader.c
+          sed -i 's|ramfb_phone_screen();|(void)0; /* this phone keeps its UEFI GOP framebuffer; no QEMU fw_cfg ramfb */|' xnuloader/loader.c
+          grep -n 'define PAYLOAD_BASE' xnuloader/loader.c | tee -a "$S"
+          grep -n 'ramfb_phone_screen' xnuloader/loader.c | tee -a "$S"
           bash xnuloader/build.sh > /tmp/loader-build.log 2>&1
           echo "== loader build =="; tail -n 8 /tmp/loader-build.log | tee -a "$S"
           # xnuloader/build.sh cd's into xnuloader/ and writes loader.efi there
